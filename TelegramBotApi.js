@@ -121,7 +121,7 @@ export class TelegramApi {
                     reply_markup: { inline_keyboard: [] }
                 });
                 this.pendingPayslips.delete(requestId);
-                return;
+                return decision === 'yes';
             }
         }
     }
