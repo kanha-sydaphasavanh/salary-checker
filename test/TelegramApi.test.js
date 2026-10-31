@@ -92,8 +92,9 @@ test("waitForPayslipDecision sends the document after Oui and removes the button
         }
     });
 
-    await telegramApi.waitForPayslipDecision("chat-123");
+    const decision = await telegramApi.waitForPayslipDecision("chat-123");
 
+    assert.equal(decision, true);
     const documentCall = posts.find(({ url }) => url === "/sendDocument");
     assert.ok(documentCall);
     assert.equal(documentCall.data.get("chat_id"), "chat-123");
@@ -138,8 +139,9 @@ test("waitForPayslipDecision does not send the document after Non", async () => 
         }
     });
 
-    await telegramApi.waitForPayslipDecision("chat-123");
+    const decision = await telegramApi.waitForPayslipDecision("chat-123");
 
+    assert.equal(decision, false);
     assert.equal(posts.some(({ url }) => url === "/sendDocument"), false);
     assert.equal(posts.at(-1).data.text, "Téléchargement annulé : fiche.pdf");
     assert.equal(telegramApi.pendingPayslips.size, 0);
