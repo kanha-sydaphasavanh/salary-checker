@@ -94,7 +94,8 @@ let state = loadState();
                 const telegramApi = new TelegramApi();
                 await telegramApi.sendMessage(process.env.TELEGRAM_CHAT_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie arrivé : ${fileName}.`);
                 await telegramApi.sendPayslipPrompt(process.env.TELEGRAM_CHAT_ID, fileName, buffer);
-                await telegramApi.waitForPayslipDecision(process.env.TELEGRAM_CHAT_ID);
+                const telegramDownloadChoice = await telegramApi.waitForPayslipDecision(process.env.TELEGRAM_CHAT_ID);
+                console.log(`[${DATETIME}] - Choix Telegram : ${telegramDownloadChoice ? 'téléchargement demandé' : 'pas de téléchargement via Telegram'}`);
             }
 
             if (!ALLOW_TELEGRAM && !ALLOW_DISCORD) {
