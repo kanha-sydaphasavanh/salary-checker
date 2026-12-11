@@ -18,13 +18,8 @@ const formatFilename = (filename) => {
 
 const logEnvInfo = () => {
     if (process.env.NODE_ENV !== 'production') {
-        console.log(logFormat('Using .env file to supply config environment variables'));
+        console.log('Using .env file to supply config environment variables');
     }
 }
 
-const logFormat = (message) => {
-    const DATETIME = getDateTime();
-    return `[${DATETIME}] - ${message}`;
-}
-
-export { getDateTime, formatFilename, logEnvInfo, logFormat };
+export { getDateTime, formatFilename, logEnvInfo };
