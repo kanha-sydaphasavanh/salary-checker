@@ -7,45 +7,27 @@ export class IluccaApi {
     constructor() {
         this.AUTH_TOKEN = process.env.ILUCCA_AUTH_TOKEN;
         this.api = axios.create({
-            baseURL: 'https://sivecogroup.ilucca.net',
+            baseURL: 'https://sivecogroup.ilucca.net/payslip/api/payslips',
             headers: {
                 'Cookie': `authToken=${this.AUTH_TOKEN}`,
                 'Content-Type': 'application/json'
             }
         });
     }
-    async getUserInfo() {
-        try {
-            const response = await this.api.get('/api/v3/users/me?fields=login');
-            return response.data;
-        }   catch (error) { 
-            console.error(`[${getDateTime()}] - Error fetching user info:`, error || error.message);
-            throw error;
-        }
-    }
+
     async getPayslips() {
         try {
-            const response = await this.api.get('/payslip/api/payslips/mine?limit=1000');
+            const response = await this.api.get('/mine?limit=1000');
             return response.data;
         } catch (error) {
-            console.error(`[${getDateTime()}] - Error fetching payslips:`, error || error.message);
-            throw error;
-        }
-    }
-
-    async sendTokenCode(payload) {
-        try {
-            const response = await this.api.post(`/payslip/api/payslips/tokens`, payload);
-            return response.data;
-        } catch (error) {
-            console.error(`[${getDateTime()}] - Error sending token code:`, error || error.message);
+            console.error(`[${getDateTime}] - Error fetching payslips:`, error || error.message);
             throw error;
         }
     }
 
     async downloadPayslip(payload) {
         try {
-            const response = await this.api.post(`/payslip/api/payslips/download`, payload, {
+            const response = await this.api.post(`/download`, payload, {
                 responseType: 'stream'
             });
             return response;
