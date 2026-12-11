@@ -34,11 +34,31 @@ test("sendMessage sends the chat ID and text", async () => {
     });
 });
 
-test("sendPayslipPrompt sends Oui/Non buttons and keeps the file pending", async () => {
+test("waitForPayslipCode asks for and returns the code sent by the target chat", async () => {
     const { telegramApi, calls } = createTelegramApi();
-    const fileBuffer = Buffer.from("payslip");
+    telegramApi.api.get = async (url, config) => {
+        calls.push({ method: "get", url, config });
+        return {
+            data: {
+                ok: true,
+                result: [
+                    { update_id: 1, message: { chat: { id: "another-chat" }, text: "wrong-code" } },
+                    { update_id: 2, message: { chat: { id: "chat-123" }, text: "  123456  " } }
+                ]
+            }
+        };
+    };
 
-    await telegramApi.sendPayslipPrompt("chat-123", "fiche.pdf", fileBuffer);
+    const code = await telegramApi.waitForPayslipCode("chat-123");
+
+    assert.equal(calls[0].data.text, "Merci d'envoyer le code de confirmation.");
+    assert.equal(code, "123456");
+});
+
+test("sendPayslipPrompt sends Oui/Non buttons and keeps the request pending", async () => {
+    const { telegramApi, calls } = createTelegramApi();
+
+    await telegramApi.sendPayslipPrompt("chat-123");
 
     const message = calls[0].data;
     const buttons = message.reply_markup.inline_keyboard[0];
@@ -47,8 +67,7 @@ test("sendPayslipPrompt sends Oui/Non buttons and keeps the file pending", async
     assert.equal(message.chat_id, "chat-123");
     assert.match(message.text, /télécharger/i);
     assert.deepEqual(buttons.map(({ text }) => text), ["Oui", "Non"]);
-    assert.equal(telegramApi.pendingPayslips.get(requestId).fileName, "fiche.pdf");
-    assert.equal(telegramApi.pendingPayslips.get(requestId).fileBuffer, fileBuffer);
+    assert.equal(telegramApi.pendingPayslips.get(requestId).chatId, "chat-123");
 });
 
 test("sendPayslipPrompt removes the pending file if Telegram rejects the message", async () => {
@@ -61,54 +80,47 @@ test("sendPayslipPrompt removes the pending file if Telegram rejects the message
     console.error = () => {};
 
     try {
-        await assert.rejects(telegramApi.sendPayslipPrompt("chat-123", "fiche.pdf", Buffer.from("pdf")), error);
+        await assert.rejects(telegramApi.sendPayslipPrompt("chat-123"), error);
         assert.equal(telegramApi.pendingPayslips.size, 0);
     } finally {
         console.error = originalConsoleError;
     }
 });
 
-test("waitForPayslipDecision sends the document after Oui and removes the buttons", async () => {
+test("waitForPayslipDecision returns true after Oui and removes the buttons", async () => {
     const { telegramApi, calls } = createTelegramApi();
-    const fileBuffer = Buffer.from("payslip content");
-    await telegramApi.sendPayslipPrompt("chat-123", "fiche.pdf", fileBuffer);
+    await telegramApi.sendPayslipPrompt("chat-123");
     const callbackData = calls[0].data.reply_markup.inline_keyboard[0][0].callback_data;
     const posts = [];
     telegramApi.api.post = async (url, data, config) => {
         posts.push({ url, data, config });
         return { data: { ok: true } };
     };
-    telegramApi.api.get = async () => ({
-        data: {
-            ok: true,
-            result: [{
-                update_id: 7,
-                callback_query: {
-                    id: "callback-1",
-                    data: callbackData,
-                    message: { chat: { id: "chat-123" }, message_id: 42 }
-                }
-            }]
-        }
-    });
+    telegramApi.api.get = async () => {
+        return {
+            data: {
+                ok: true,
+                result: [{
+                    update_id: 7,
+                    callback_query: {
+                        id: "callback-1",
+                        data: callbackData,
+                        message: { chat: { id: "chat-123" }, message_id: 42 }
+                    }
+                }]
+            }
+        };
+    };
 
     const decision = await telegramApi.waitForPayslipDecision("chat-123");
 
     assert.equal(decision, true);
-    const documentCall = posts.find(({ url }) => url === "/sendDocument");
-    assert.ok(documentCall);
-    assert.equal(documentCall.data.get("chat_id"), "chat-123");
-    assert.equal(documentCall.data.get("document").name, "fiche.pdf");
-    assert.deepEqual(
-        Buffer.from(await documentCall.data.get("document").arrayBuffer()),
-        fileBuffer
-    );
     assert.deepEqual(posts.at(-1), {
         url: "/editMessageText",
         data: {
             chat_id: "chat-123",
             message_id: 42,
-            text: "Fichier envoyé : fiche.pdf",
+            text: "Confirmation reçue. Le code va être demandé.",
             reply_markup: { inline_keyboard: [] }
         },
         config: undefined
@@ -118,7 +130,7 @@ test("waitForPayslipDecision sends the document after Oui and removes the button
 
 test("waitForPayslipDecision does not send the document after Non", async () => {
     const { telegramApi, calls } = createTelegramApi();
-    await telegramApi.sendPayslipPrompt("chat-123", "fiche.pdf", Buffer.from("payslip"));
+    await telegramApi.sendPayslipPrompt("chat-123");
     const callbackData = calls[0].data.reply_markup.inline_keyboard[0][1].callback_data;
     const posts = [];
     telegramApi.api.post = async (url, data) => {
@@ -143,14 +155,13 @@ test("waitForPayslipDecision does not send the document after Non", async () => 
 
     assert.equal(decision, false);
     assert.equal(posts.some(({ url }) => url === "/sendDocument"), false);
-    assert.equal(posts.at(-1).data.text, "Téléchargement annulé : fiche.pdf");
+    assert.equal(posts.at(-1).data.text, "Téléchargement annulé.");
     assert.equal(telegramApi.pendingPayslips.size, 0);
 });
 
 test("waitForPayslipDecision ignores stale callback queries instead of crashing on 400", async () => {
     const { telegramApi, calls } = createTelegramApi();
-    const fileBuffer = Buffer.from("payslip content");
-    await telegramApi.sendPayslipPrompt("chat-123", "fiche.pdf", fileBuffer);
+    await telegramApi.sendPayslipPrompt("chat-123");
     const callbackData = calls[0].data.reply_markup.inline_keyboard[0][0].callback_data;
     const posts = [];
 
@@ -198,9 +209,9 @@ test("waitForPayslipDecision ignores stale callback queries instead of crashing 
         return { data: { ok: true } };
     };
 
-    await telegramApi.waitForPayslipDecision("chat-123");
+    const decision = await telegramApi.waitForPayslipDecision("chat-123");
 
-    assert.equal(posts.some(({ url }) => url === "/sendDocument"), true);
+    assert.equal(decision, true);
     assert.equal(telegramApi.pendingPayslips.size, 0);
 });
 

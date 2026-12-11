@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'fs';
 import { resolve as _resolve } from 'path';
 import 'dotenv/config'; // Only for dev mode
-import { getDateTime, formatFilename, logEnvInfo } from './utils.js';
+import { getDateTime, formatFilename, logEnvInfo, logFormat } from './utils.js';
 import { NextcloudWebdav } from './NextcloudWebdav.js';
 import { DiscordBotApi } from './DiscordBotApi.js';
 import { IluccaApi } from './IlluccaApi.js';
@@ -50,7 +50,7 @@ let state = loadState();
             return;
         }
 
-        console.log(`[${DATETIME}] - Nombre de fiches de paie : ${items.length}`);
+        console.log(logFormat(`Nombre de fiches de paie : ${items.length}`));
 
         if (items.length > state.lastLength) {
 
@@ -60,18 +60,52 @@ let state = loadState();
                 token: '',
             };
 
+            const ALLOW_TELEGRAM = process.env.TELEGRAM_ALLOW_NOTIFICATIONS === "true";
+            const ALLOW_DISCORD = process.env.ALLOW_DISCORD_NOTIFICATIONS === "true";
 
+            if (ALLOW_DISCORD) {
+                const discordBotApi = new DiscordBotApi();
+                await discordBotApi.sendMessage(process.env.DISCORD_CHANNEL_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie détectée (id : ${firstId}).`);
+            }
 
-            const downloadResponse = await api_ilucca.downloadPayslip(payload);
+            if (!ALLOW_TELEGRAM) {
+                console.log(logFormat('Confirmation Telegram désactivée : téléchargement ignoré.'));
+                return;
+            }
+
+            const telegramApi = new TelegramApi();
+            await telegramApi.sendMessage(process.env.TELEGRAM_CHAT_ID, `\u{1F4B8}\u{1F4B8} - Une nouvelle fiche de paie est disponible.`);
+            await telegramApi.sendPayslipPrompt(process.env.TELEGRAM_CHAT_ID);
+            const telegramDownloadChoice = await telegramApi.waitForPayslipDecision(process.env.TELEGRAM_CHAT_ID);
+            console.log(logFormat(`Choix Telegram : ${telegramDownloadChoice ? 'téléchargement demandé' : 'pas de téléchargement via Telegram'}`));
+
+            if (!telegramDownloadChoice) {
+                saveState({ lastLength: items.length });
+                state = { lastLength: items.length };
+                return;
+            }
+            const payloadToken = {
+                forceEmail: true,
+                sentToPersonalEmail: true
+            }
+
+            await api_ilucca.sendTokenCode(payloadToken);
+            const tokenCode = await telegramApi.waitForPayslipCode(process.env.TELEGRAM_CHAT_ID);
+
+            const downloadResponse = await api_ilucca.downloadPayslip({
+                ...payload,
+                token: `${btoa(await api_ilucca.getUserInfo().then(user => user.data.login))}:${btoa(tokenCode)}`
+            });
             if (downloadResponse.status !== 200) {
                 console.error(`[${DATETIME}] - Erreur lors du téléchargement :`, downloadResponse.statusText);
                 return;
             }
 
             const fileName = formatFilename(downloadResponse.headers['content-disposition'].match(/filename="(.+?)"/)[1]);
-            console.log(`[${DATETIME}] - Nouvelle fiche détectée, id : ${firstId} - Nom du fichier : ${fileName}`);
+            console.log(logFormat(`Nouvelle fiche détectée, id : ${firstId} - Nom du fichier : ${fileName}`));
 
             saveState({ lastLength: items.length });
+            state = { lastLength: items.length };
 
             const chunks = [];
             for await (const chunk of downloadResponse.data) {
@@ -79,55 +113,27 @@ let state = loadState();
             }
             const buffer = Buffer.concat(chunks);
 
-
-
-            const ALLOW_DISCORD = process.env.ALLOW_DISCORD_NOTIFICATIONS === "true";
-
-            if (ALLOW_DISCORD) {
-                const discordBotApi = new DiscordBotApi();
-                await discordBotApi.sendMessage(process.env.DISCORD_CHANNEL_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie arrivé : ${fileName}.`);
-            }
-
-            const ALLOW_TELEGRAM = process.env.TELEGRAM_ALLOW_NOTIFICATIONS === "true";
-
-            if (ALLOW_TELEGRAM) {
-                const telegramApi = new TelegramApi();
-                await telegramApi.sendMessage(process.env.TELEGRAM_CHAT_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie arrivé : ${fileName}.`);
-                await telegramApi.sendPayslipPrompt(process.env.TELEGRAM_CHAT_ID, fileName, buffer);
-                const telegramDownloadChoice = await telegramApi.waitForPayslipDecision(process.env.TELEGRAM_CHAT_ID);
-                console.log(`[${DATETIME}] - Choix Telegram : ${telegramDownloadChoice ? 'téléchargement demandé' : 'pas de téléchargement via Telegram'}`);
-            }
-
-            if (!ALLOW_TELEGRAM && !ALLOW_DISCORD) {
-                console.log(`[${DATETIME}] - Aucune notification activée.`);
-            }
+            await telegramApi.sendPayslipDocument(process.env.TELEGRAM_CHAT_ID, fileName, buffer);
 
             const ALLOW_DOWNLOAD = process.env.ALLOW_DOWNLOAD === "true";
 
             
             if (ALLOW_DOWNLOAD) {
        
-                console.log(`[${DATETIME}] - Téléchargement activé, la fiche de paie sera sauvegardée.`);
+                console.log(logFormat('Téléchargement activé, la fiche de paie sera sauvegardée.'));
                 try {
                     const filePath = `${process.env.NEXTCLOUD_WEBDAV_PATH_TARGET}/${fileName}`;
                     const webdavClient = new NextcloudWebdav();
                     await webdavClient.uploadFile(filePath, buffer);
-                    console.log(`[${DATETIME}] - Fichier téléchargé et sauvegardé : ${filePath}`);
+                    console.log(logFormat(`Fichier téléchargé et sauvegardé : ${filePath}`));
                 } catch (error) {
                     console.error(`[${DATETIME}] - Erreur lors de l'envoi vers WebDAV :`, error);
                 }
             } else {
-                console.log(`[${DATETIME}] - Téléchargement désactivé, la fiche de paie ne sera pas sauvegardée sur le serveur WebDAV.`);
-                return;
+                console.log(logFormat('Téléchargement désactivé, la fiche de paie ne sera pas sauvegardée sur le serveur WebDAV.'));
             }
-            // Save the new state after processing
-            saveState({ lastLength: items.length });
-
-
-            // Reset state en mémoire
-            state = { lastLength: 0 };
         } else {
-            console.log(`[${DATETIME}] - Pas de nouvelle fiche de paie.`);
+            console.log(logFormat('Pas de nouvelle fiche de paie.'));
         }
     } catch (error) {
         console.error(`[${DATETIME}] - Erreur lors de la vérification des fiches de paie :`, error.stack || error.message || error);
