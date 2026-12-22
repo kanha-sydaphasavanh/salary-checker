@@ -6,6 +6,7 @@ import "dotenv/config";
 
 export class TelegramApi {
     pendingPayslips = new Map();
+    updateOffset = 0;
 
     constructor() {
         this.api = axios.create({
@@ -29,14 +30,14 @@ export class TelegramApi {
         }
     }
 
-    async sendPayslipPrompt(chatId, fileName, fileBuffer) {
+    async sendPayslipPrompt(chatId) {
         const requestId = randomUUID();
-        this.pendingPayslips.set(requestId, { chatId, fileName, fileBuffer });
+        this.pendingPayslips.set(requestId, { chatId });
 
         try {
             const response = await this.api.post(`/sendMessage`, {
                 chat_id: chatId,
-                text: `Souhaites-tu la télécharger ?`,
+                text: `Souhaites-tu télécharger la nouvelle fiche de paie ?`,
                 reply_markup: {
                     inline_keyboard: [[
                         { text: "Oui", callback_data: `payslip_yes:${requestId}` },
@@ -52,26 +53,69 @@ export class TelegramApi {
         }
     }
 
-    async waitForPayslipDecision(chatId) {
-        let offset = 0;
+    async getUpdates(allowedUpdates) {
+        const response = await this.api.get('/getUpdates', {
+            params: {
+                offset: this.updateOffset,
+                timeout: 30,
+                allowed_updates: allowedUpdates
+            },
+            timeout: 35000
+        });
+        const updates = response.data.result;
+
+        if (!response.data.ok || !Array.isArray(updates)) {
+            throw new Error('Réponse inattendue de Telegram lors de la lecture des réponses.');
+        }
+
+        return updates;
+    }
+
+    async askForDownloadCode(chatId) {
+        await this.sendMessage(chatId, "Entre le code reçu pour confirmer le téléchargement :");
 
         while (true) {
-            const response = await this.api.get('/getUpdates', {
-                params: {
-                    offset,
-                    timeout: 30,
-                    allowed_updates: ['callback_query']
-                },
-                timeout: 35000
-            });
-            const updates = response.data.result;
-
-            if (!response.data.ok || !Array.isArray(updates)) {
-                throw new Error('Réponse inattendue de Telegram lors de la lecture des réponses.');
-            }
+            const updates = await this.getUpdates(['message']);
 
             for (const update of updates) {
-                offset = update.update_id + 1;
+                this.updateOffset = update.update_id + 1;
+                const message = update.message;
+
+                if (!message || typeof message.text !== 'string' || String(message.chat?.id) !== String(chatId)) {
+                    continue;
+                }
+
+                try {
+                    await this.api.post('/deleteMessage', { chat_id: chatId, message_id: message.message_id });
+                } catch (error) {
+                    console.warn(`[${getDateTime()}] - Impossible de supprimer le message contenant le code pour ${chatId}:`, error?.response?.data || error.message || error);
+                }
+
+                const code = message.text.trim();
+                if (code) {
+                    return code;
+                }
+
+                await this.sendMessage(chatId, "Le code ne peut pas être vide. Réessaie.");
+            }
+        }
+    }
+
+    async sendPayslip(chatId, fileName, fileBuffer) {
+        const formData = new FormData();
+        formData.append('chat_id', String(chatId));
+        formData.append('document', new Blob([fileBuffer], { type: 'application/pdf' }), fileName);
+        await this.api.post('/sendDocument', formData, {
+            headers: { 'Content-Type': 'multipart/form-data' }
+        });
+    }
+
+    async waitForPayslipDecision(chatId) {
+        while (true) {
+            const updates = await this.getUpdates(['callback_query']);
+
+            for (const update of updates) {
+                this.updateOffset = update.update_id + 1;
                 const callback = update.callback_query;
                 const callbackData = callback?.data;
 
@@ -97,27 +141,18 @@ export class TelegramApi {
                 try {
                     await this.api.post('/answerCallbackQuery', {
                         callback_query_id: callback.id,
-                        text: decision === 'yes' ? 'Envoi du fichier…' : 'Téléchargement annulé.'
+                        text: decision === 'yes' ? 'Code de confirmation requis…' : 'Téléchargement annulé.'
                     });
                 } catch (error) {
                     console.warn(`[${getDateTime()}] - Impossible de confirmer le callback Telegram pour ${chatId}:`, error?.response?.data || error.message || error);
-                }
-
-                if (decision === 'yes') {
-                    const formData = new FormData();
-                    formData.append('chat_id', String(chatId));
-                    formData.append('document', new Blob([payslip.fileBuffer], { type: 'application/pdf' }), payslip.fileName);
-                    await this.api.post('/sendDocument', formData, {
-                        headers: { 'Content-Type': 'multipart/form-data' }
-                    });
                 }
 
                 await this.api.post('/editMessageText', {
                     chat_id: chatId,
                     message_id: callback.message.message_id,
                     text: decision === 'yes'
-                        ? `Fichier envoyé : ${payslip.fileName}`
-                        : `Téléchargement annulé : ${payslip.fileName}`,
+                        ? `Téléchargement confirmé.`
+                        : `Téléchargement annulé.`,
                     reply_markup: { inline_keyboard: [] }
                 });
                 this.pendingPayslips.delete(requestId);
