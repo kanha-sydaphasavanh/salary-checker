@@ -4,7 +4,7 @@ import 'dotenv/config'; // Only for dev mode
 import { getDateTime, formatFilename, logEnvInfo } from './utils.js';
 import { NextcloudWebdav } from './NextcloudWebdav.js';
 import { DiscordBotApi } from './DiscordBotApi.js';
-import { IluccaApi } from './IlluccaApi.js';
+import { IluccaApi } from './IluccaApi.js';
 import { TelegramApi } from './TelegramBotApi.js';
 
 const DATETIME = getDateTime();
@@ -38,6 +38,12 @@ const saveState = (state) => {
     }
 }
 
+const buildDownloadToken = (email, code) => {
+    const encodedEmail = Buffer.from(email, 'utf8').toString('base64');
+    const encodedCode = Buffer.from(code, 'utf8').toString('base64');
+    return `${encodedEmail}:${encodedCode}`;
+};
+
 let state = loadState();
 (async () => {
     try {
@@ -59,10 +65,72 @@ let state = loadState();
                 ids: [firstId],
                 token: '',
             };
+            const ALLOW_DISCORD = process.env.ALLOW_DISCORD_NOTIFICATIONS === "true";
+            const ALLOW_TELEGRAM = process.env.TELEGRAM_ALLOW_NOTIFICATIONS === "true";
+            const ALLOW_DOWNLOAD = process.env.ALLOW_DOWNLOAD === "true";
+            let telegramApi;
+            let telegramDownloadChoice = false;
+            let tokenEmail;
 
+            if (ALLOW_TELEGRAM) {
+                telegramApi = new TelegramApi();
+                await telegramApi.sendMessage(process.env.TELEGRAM_CHAT_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie arrivée.`);
+                await telegramApi.sendPayslipPrompt(process.env.TELEGRAM_CHAT_ID);
+                telegramDownloadChoice = await telegramApi.waitForPayslipDecision(process.env.TELEGRAM_CHAT_ID);
+                console.log(`[${DATETIME}] - Choix Telegram : ${telegramDownloadChoice ? 'téléchargement demandé' : 'pas de téléchargement via Telegram'}`);
+                
+                if (telegramDownloadChoice) {
+                    await api_ilucca.getTokenCode({ forceEmail: true, sentToPersonalEmail: true });
+                    const userInfo = await api_ilucca.getInfo();
+                    const email = userInfo?.data.login;
+                    if (typeof email !== 'string' || !email.trim()) {
+                        throw new Error('Impossible de récupérer l’adresse e-mail du compte Ilucca.');
+                    }
 
+                    tokenEmail = email.trim();
+                    const code = await telegramApi.askForDownloadCode(process.env.TELEGRAM_CHAT_ID);
+                    payload.token = buildDownloadToken(tokenEmail, code);
+                }
+            }
 
-            const downloadResponse = await api_ilucca.downloadPayslip(payload);
+            if (!ALLOW_TELEGRAM && !ALLOW_DISCORD) {
+                console.log(`[${DATETIME}] - Aucune notification activée.`);
+            }
+
+            if (!ALLOW_DOWNLOAD && !telegramDownloadChoice && !ALLOW_DISCORD) {
+                console.log(`[${DATETIME}] - Aucun téléchargement demandé.`);
+                saveState({ lastLength: items.length });
+                return;
+            }
+
+            let downloadResponse;
+            for (let attempt = 1; attempt <= 5; attempt += 1) {
+                try {
+                    downloadResponse = await api_ilucca.downloadPayslip(payload);
+                    break;
+                } catch (error) {
+                    if (!telegramDownloadChoice || ![400, 401, 403].includes(error?.response?.status)) {
+                        throw error;
+                    }
+
+                    if (attempt === 5) {
+                        await telegramApi.sendMessage(
+                            process.env.TELEGRAM_CHAT_ID,
+                            "Code incorrect. Tu as épuisé tes 5 tentatives. Téléchargement annulé."
+                        );
+                        saveState({ lastLength: items.length });
+                        return;
+                    }
+
+                    await telegramApi.sendMessage(
+                        process.env.TELEGRAM_CHAT_ID,
+                        `Code incorrect. Il te reste ${5 - attempt} essai(s).`
+                    );
+                    const code = await telegramApi.askForDownloadCode(process.env.TELEGRAM_CHAT_ID);
+                    payload.token = buildDownloadToken(tokenEmail, code);
+                }
+            }
+
             if (downloadResponse.status !== 200) {
                 console.error(`[${DATETIME}] - Erreur lors du téléchargement :`, downloadResponse.statusText);
                 return;
@@ -71,42 +139,24 @@ let state = loadState();
             const fileName = formatFilename(downloadResponse.headers['content-disposition'].match(/filename="(.+?)"/)[1]);
             console.log(`[${DATETIME}] - Nouvelle fiche détectée, id : ${firstId} - Nom du fichier : ${fileName}`);
 
-            saveState({ lastLength: items.length });
-
             const chunks = [];
             for await (const chunk of downloadResponse.data) {
                 chunks.push(chunk);
             }
             const buffer = Buffer.concat(chunks);
-
-
-
-            const ALLOW_DISCORD = process.env.ALLOW_DISCORD_NOTIFICATIONS === "true";
+            saveState({ lastLength: items.length });
 
             if (ALLOW_DISCORD) {
                 const discordBotApi = new DiscordBotApi();
                 await discordBotApi.sendMessage(process.env.DISCORD_CHANNEL_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie arrivé : ${fileName}.`);
             }
 
-            const ALLOW_TELEGRAM = process.env.TELEGRAM_ALLOW_NOTIFICATIONS === "true";
-
-            if (ALLOW_TELEGRAM) {
-                const telegramApi = new TelegramApi();
-                await telegramApi.sendMessage(process.env.TELEGRAM_CHAT_ID, `\u{1F4B8}\u{1F4B8} - Nouvelle fiche de paie arrivé : ${fileName}.`);
-                await telegramApi.sendPayslipPrompt(process.env.TELEGRAM_CHAT_ID, fileName, buffer);
-                const telegramDownloadChoice = await telegramApi.waitForPayslipDecision(process.env.TELEGRAM_CHAT_ID);
-                console.log(`[${DATETIME}] - Choix Telegram : ${telegramDownloadChoice ? 'téléchargement demandé' : 'pas de téléchargement via Telegram'}`);
+            if (telegramDownloadChoice) {
+                await telegramApi.sendPayslip(process.env.TELEGRAM_CHAT_ID, fileName, buffer);
             }
 
-            if (!ALLOW_TELEGRAM && !ALLOW_DISCORD) {
-                console.log(`[${DATETIME}] - Aucune notification activée.`);
-            }
-
-            const ALLOW_DOWNLOAD = process.env.ALLOW_DOWNLOAD === "true";
-
-            
             if (ALLOW_DOWNLOAD) {
-       
+
                 console.log(`[${DATETIME}] - Téléchargement activé, la fiche de paie sera sauvegardée.`);
                 try {
                     const filePath = `${process.env.NEXTCLOUD_WEBDAV_PATH_TARGET}/${fileName}`;
